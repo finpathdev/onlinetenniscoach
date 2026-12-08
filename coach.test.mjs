@@ -27,7 +27,9 @@ import {
   sessionBoard,
   quietSpans,
   detectCourtLines,
-  liveStrokeTick
+  liveStrokeTick,
+  strokesFromPoseSamples,
+  bytesLookLikeHevc
 } from "./coach.js";
 
 const feet = Object.fromEntries(COURT_REFERENCES.map(r => [r.feet, r.label]));
@@ -247,5 +249,57 @@ const tick = liveStrokeTick(
   { t: 1.2, wristX: 0.7, wristY: 0.3, shoulderY: 0.45, torso: 0.08 }
 );
 assert.equal(tick.shot, true);
+
+function recordedPose(t, speed, wristX) {
+  return {
+    t,
+    visible: true,
+    bodySpeed: speed,
+    normSpeed: 0.2,
+    dx: 4,
+    dy: -1,
+    wrist: { x: wristX, y: 0.4 },
+    elbow: { x: wristX - 0.02, y: 0.46 },
+    shoulder: { x: 0.5, y: 0.48 },
+    offShoulder: { x: 0.42, y: 0.48 },
+    hip: { x: 0.5, y: 0.66 },
+    offHip: { x: 0.44, y: 0.66 },
+    knee: { x: 0.5, y: 0.78, visibility: 0.2 },
+    ankle: { x: 0.5, y: 0.9, visibility: 0.2 },
+    otherWrist: { x: 0.4, y: 0.52 },
+    nose: { x: 0.48, y: 0.4, z: 0.05 }
+  };
+}
+const recordedSwing = [
+  recordedPose(1, 0.2, 0.5),
+  recordedPose(1.125, 4.4, 0.58),
+  recordedPose(1.25, 5.2, 0.66),
+  recordedPose(1.375, 3.1, 0.72),
+  recordedPose(1.5, 0.2, 0.5)
+];
+const firstRead = strokesFromPoseSamples(recordedSwing, { handedness: "right", level: "intermediate" });
+const secondRead = strokesFromPoseSamples(recordedSwing, { handedness: "right", level: "intermediate" });
+assert.deepEqual(secondRead, firstRead);
+assert.equal(firstRead.length, 1);
+assert.equal(firstRead[0].time, 1.25);
+assert.equal(firstRead[0].type, secondRead[0].type);
+
+function mp4Box(type, payload) {
+  const body = new TextEncoder().encode(payload);
+  const out = new Uint8Array(8 + body.length);
+  new DataView(out.buffer).setUint32(0, out.length);
+  out.set(new TextEncoder().encode(type), 4);
+  out.set(body, 8);
+  return out;
+}
+function joinBytes(parts) {
+  const size = parts.reduce((sum, part) => sum + part.length, 0);
+  const out = new Uint8Array(size);
+  let cursor = 0;
+  parts.forEach(part => { out.set(part, cursor); cursor += part.length; });
+  return out;
+}
+assert.equal(bytesLookLikeHevc(joinBytes([mp4Box("ftyp", "isom"), mp4Box("moov", "stsdhvc1")])), true);
+assert.equal(bytesLookLikeHevc(mp4Box("ftyp", "isomiso2avc1")), false);
 
 console.log("coach.test.mjs: ok");
