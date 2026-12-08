@@ -742,6 +742,119 @@ export function liveStrokeTick(prev, sample) {
   };
 }
 
+export function strokesFromPoseSamples(samples, options = {}) {
+  const handedness = options.handedness || "right";
+  const level = options.level || "intermediate";
+  const frameWidth = options.frameWidth || 0;
+  const frameHeight = options.frameHeight || 0;
+  const groups = [];
+  let group = null;
+  (samples || []).forEach(sample => {
+    const torso = Math.hypot(sample.shoulder.x - sample.hip.x, sample.shoulder.y - sample.hip.y) || 0.05;
+    const minMove = Math.max(0.025, Math.min(0.12, torso * 1.1));
+    const hot = sample.visible && sample.bodySpeed > 2.4 && sample.normSpeed > minMove;
+    if (hot) {
+      if (!group) group = [];
+      group.push(sample);
+    } else if (group) {
+      const quietFor = sample.t - group[group.length - 1].t;
+      if (quietFor < 0.4) group.push(sample);
+      else { groups.push(group); group = null; }
+    }
+  });
+  if (group) groups.push(group);
+  const merged = [];
+  groups.forEach(frames => {
+    const prev = merged[merged.length - 1];
+    if (prev && frames[0].t - prev[prev.length - 1].t < 0.45) prev.push(...frames);
+    else merged.push(frames.slice());
+  });
+  const shots = [];
+  merged.forEach(frames => {
+    const peak = frames.reduce((best, frame) => (frame.bodySpeed > best.bodySpeed ? frame : best));
+    const peakTorso = Math.hypot(peak.shoulder.x - peak.hip.x, peak.shoulder.y - peak.hip.y) || 0.05;
+    if (peak.bodySpeed < 2.4 || peak.normSpeed < Math.max(0.035, Math.min(0.16, peakTorso * 1.4))) return;
+    const highest = frames.reduce((best, frame) => {
+      const torso = Math.hypot(frame.shoulder.x - frame.hip.x, frame.shoulder.y - frame.hip.y) || 0.05;
+      const above = (frame.shoulder.y - frame.wrist.y) / torso;
+      return above > best.above ? { sample: frame, above } : best;
+    }, { sample: frames[0], above: -Infinity });
+    const tossed = frames.some(frame => {
+      const torso = Math.hypot(frame.shoulder.x - frame.hip.x, frame.shoulder.y - frame.hip.y) || 0.05;
+      return frame.otherWrist && (frame.shoulder.y - frame.otherWrist.y) / torso > 0.35;
+    });
+    const serving = tossed && highest.above > 0.3;
+    const chosen = serving ? highest.sample : peak;
+    let type = serving ? "Serve / Overhead" : classifyShot(chosen.wrist, chosen.shoulder, chosen.hip, chosen.dx || 0, chosen.dy || 0, handedness, {
+      offShoulder: chosen.offShoulder,
+      otherWrist: chosen.otherWrist,
+      nose: chosen.nose
+    });
+    if (type === "Volley" && chosen.hip.y > 0.42) type = "Forehand";
+    const note = noteForShot(type, {
+      wrist: chosen.wrist,
+      elbow: chosen.elbow,
+      shoulder: chosen.shoulder,
+      offShoulder: chosen.offShoulder,
+      hip: chosen.hip,
+      offHip: chosen.offHip,
+      frontKnee: chosen.knee,
+      frontAnkle: chosen.ankle,
+      nose: chosen.nose
+    }, level);
+    const ball = chosen.ball;
+    shots.push({
+      time: chosen.t,
+      type,
+      speedEst: chosen.ballMph == null ? null : Math.round(chosen.ballMph),
+      spin: "—",
+      note,
+      ballX: ball && frameWidth ? ball.x / frameWidth : (ball ? ball.x : null),
+      ballY: ball && frameHeight ? ball.y / frameHeight : (ball ? ball.y : null)
+    });
+  });
+  return shots;
+}
+
+function codecText(bytes) {
+  return new TextDecoder("latin1").decode(bytes);
+}
+
+export function bytesLookLikeHevc(bytes) {
+  if (!bytes || bytes.length < 12) return false;
+  const head = codecText(bytes.subarray(0, Math.min(bytes.length, 96)));
+  const ftypAt = head.indexOf("ftyp");
+  if (ftypAt >= 0) {
+    const brands = head.slice(ftypAt, ftypAt + 48);
+    if (brands.includes("hvc1") || brands.includes("hev1")) return true;
+    if (brands.includes("avc1") || brands.includes("avc3")) return false;
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let offset = 0;
+  while (offset + 8 <= bytes.length) {
+    let size = view.getUint32(offset);
+    const type = String.fromCharCode(bytes[offset + 4], bytes[offset + 5], bytes[offset + 6], bytes[offset + 7]);
+    let header = 8;
+    if (size === 1 && offset + 16 <= bytes.length) {
+      const extended = view.getBigUint64(offset + 8);
+      if (extended > BigInt(Number.MAX_SAFE_INTEGER)) break;
+      size = Number(extended);
+      header = 16;
+    }
+    if (size < header) break;
+    const end = offset + size;
+    if (type === "moov" || type === "stsd") {
+      const slice = codecText(bytes.subarray(offset + header, Math.min(bytes.length, end)));
+      if (slice.includes("hvc1") || slice.includes("hev1") || slice.includes("hvcC")) return true;
+      if (type === "moov" && (slice.includes("avc1") || slice.includes("avcC"))) return false;
+    }
+    if (end <= offset || end > bytes.length) break;
+    offset = end;
+  }
+  const loose = codecText(bytes);
+  return /moov|stsd/.test(loose) && /hvc1|hev1|hvcC/.test(loose);
+}
+
 export function buildSampleSession(now = new Date()) {
   const events = [
     { time: 1.4, type: "Forehand", speedEst: 62, spin: "topspin", note: "solid contact point out in front of the body", ballX: 0.66, ballY: 0.72 },
